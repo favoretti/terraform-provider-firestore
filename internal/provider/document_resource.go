@@ -3,10 +3,13 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -315,10 +318,24 @@ func extractDocumentID(name string) string {
 	return name[strings.LastIndex(name, "/")+1:]
 }
 
+// decodeJSON is json.Unmarshal that keeps numbers as json.Number, so integers above 2^53
+// keep every digit instead of being rounded to the nearest float64.
+func decodeJSON(s string, v interface{}) error {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected data after the JSON value")
+	}
+	return nil
+}
+
 // jsonToFirestoreFields converts a JSON string to Firestore field format
 func jsonToFirestoreFields(jsonStr string) (map[string]interface{}, error) {
 	var data map[string]interface{}
-	if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+	if err := decodeJSON(jsonStr, &data); err != nil {
 		return nil, fmt.Errorf("invalid JSON: %w", err)
 	}
 
@@ -338,6 +355,12 @@ func convertToFirestoreValue(v interface{}) interface{} {
 	switch val := v.(type) {
 	case bool:
 		return map[string]interface{}{"booleanValue": val}
+	case json.Number:
+		if i, err := val.Int64(); err == nil {
+			return map[string]interface{}{"integerValue": strconv.FormatInt(i, 10)}
+		}
+		f, _ := val.Float64() // out of float64 range gives ±Inf, which the request encoder then rejects
+		return map[string]interface{}{"doubleValue": f}
 	case float64:
 		// Check if it's an integer
 		if val == float64(int64(val)) {

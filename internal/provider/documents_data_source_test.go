@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -128,6 +129,89 @@ func TestBuildFieldFilter_BooleanValue(t *testing.T) {
 	}
 }
 
+// Verifies Read turns real where, where_group, order_by and limit config into the
+// query Firestore receives, and rejects bad operators before sending anything.
+// The runStructuredQuery tests pass ready-made structs, so only this test checks
+// that config reaches those structs.
+func TestDocumentsDataSource_Read_Query(t *testing.T) {
+	// The blocks as plain Go values, the way Terraform sends them.
+	type cond struct {
+		Field    string `tfsdk:"field"`
+		Operator string `tfsdk:"operator"`
+		Value    string `tfsdk:"value"`
+	}
+	type group struct {
+		GroupOperator string `tfsdk:"group_operator"`
+		Where         []cond `tfsdk:"where"`
+	}
+	type order struct {
+		Field     string `tfsdk:"field"`
+		Direction string `tfsdk:"direction"`
+	}
+	// status = "active" AND (role = "admin" OR role = "editor"), names Z to A, at most 10.
+	const wantQuery = `{
+		"from": [{"collectionId": "users"}],
+		"where": {"compositeFilter": {"op": "AND", "filters": [
+			{"fieldFilter": {"field": {"fieldPath": "status"}, "op": "EQUAL", "value": {"stringValue": "active"}}},
+			{"compositeFilter": {"op": "OR", "filters": [
+				{"fieldFilter": {"field": {"fieldPath": "role"}, "op": "EQUAL", "value": {"stringValue": "admin"}}},
+				{"fieldFilter": {"field": {"fieldPath": "role"}, "op": "EQUAL", "value": {"stringValue": "editor"}}}
+			]}}
+		]}},
+		"orderBy": [{"field": {"fieldPath": "name"}, "direction": "DESCENDING"}],
+		"limit": 10
+	}`
+	tests := []struct {
+		desc, filterOp, groupOp, wantErr string
+	}{
+		{"valid query", "AND", "OR", ""},
+		{"bad filter_operator", "XOR", "OR", "Invalid filter_operator"},
+		{"bad group_operator", "AND", "NAND", "Invalid group_operator"},
+	}
+
+	ctx := context.Background()
+	var sr datasource.SchemaResponse
+	(&DocumentsDataSource{}).Schema(ctx, datasource.SchemaRequest{}, &sr)
+
+	for _, tt := range tests {
+		cfg := tfsdk.State{Schema: sr.Schema, Raw: tftypes.NewValue(sr.Schema.Type().TerraformType(ctx), nil)}
+		for name, v := range map[string]interface{}{
+			"collection":      "users",
+			"filter_operator": tt.filterOp,
+			"limit":           int64(10),
+			"where":           []cond{{"status", "EQUAL", `"active"`}},
+			"where_group":     []group{{tt.groupOp, []cond{{"role", "EQUAL", `"admin"`}, {"role", "EQUAL", `"editor"`}}}},
+			"order_by":        []order{{"name", "DESCENDING"}},
+		} {
+			if diags := cfg.SetAttribute(ctx, path.Root(name), v); diags.HasError() {
+				t.Fatalf("%s: setting %s: %v", tt.desc, name, diags)
+			}
+		}
+		var rec recorded
+		d := &DocumentsDataSource{client: fakeFirestore(t, http.StatusOK, `[]`, &rec)}
+		resp := &datasource.ReadResponse{State: tfsdk.State{Schema: sr.Schema}}
+		d.Read(ctx, datasource.ReadRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: cfg.Raw}}, resp)
+
+		if tt.wantErr != "" {
+			if !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != tt.wantErr || rec.Method != "" {
+				t.Errorf("%s: diags = %v, request = %q; want error %q and no request", tt.desc, resp.Diagnostics, rec.Method, tt.wantErr)
+			}
+			continue
+		}
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: unexpected diags: %v", tt.desc, resp.Diagnostics)
+		}
+		var want interface{}
+		if err := json.Unmarshal([]byte(wantQuery), &want); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(rec.Body["structuredQuery"], want) {
+			got, _ := json.Marshal(rec.Body["structuredQuery"])
+			t.Errorf("%s: query = %s", tt.desc, got)
+		}
+	}
+}
+
 // Verifies a subcollection is queried from its parent document (Firestore only
 // accepts a single segment as collectionId), and a top-level one from the root.
 func TestRunStructuredQuery_CollectionPath(t *testing.T) {
@@ -138,33 +222,20 @@ func TestRunStructuredQuery_CollectionPath(t *testing.T) {
 		{"users/u1/orders", "/v1/projects/test-project/databases/(default)/documents/users/u1:runQuery", "orders"},
 	}
 	for _, tt := range tests {
-		var gotPath string
-		var body struct {
-			StructuredQuery struct {
-				From []struct {
-					CollectionID string `json:"collectionId"`
-				} `json:"from"`
-			} `json:"structuredQuery"`
-		}
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotPath = r.URL.Path
-			json.NewDecoder(r.Body).Decode(&body)
-			w.Write([]byte(`[{"readTime": "2024-01-01T00:00:00Z"}]`))
-		}))
-
-		ds := &DocumentsDataSource{client: newTestClient(server)}
+		var rec recorded
+		ds := &DocumentsDataSource{client: fakeFirestore(t, http.StatusOK, `[{"readTime": "2024-01-01T00:00:00Z"}]`, &rec)}
 		_, diags := ds.runStructuredQuery(context.Background(), "test-project", "(default)", tt.collection,
 			nil, nil, nil, types.Int64Null(), "AND")
-		server.Close()
 
 		if diags.HasError() {
 			t.Fatalf("%s: unexpected diags: %v", tt.collection, diags)
 		}
-		if gotPath != tt.wantPath {
-			t.Errorf("%s: path = %s, want %s", tt.collection, gotPath, tt.wantPath)
+		if rec.Path != tt.wantPath {
+			t.Errorf("%s: path = %s, want %s", tt.collection, rec.Path, tt.wantPath)
 		}
-		if len(body.StructuredQuery.From) != 1 || body.StructuredQuery.From[0].CollectionID != tt.wantCollectionID {
-			t.Errorf("%s: from = %+v, want collectionId %s", tt.collection, body.StructuredQuery.From, tt.wantCollectionID)
+		sq, _ := rec.Body["structuredQuery"].(map[string]interface{})
+		if want := []interface{}{map[string]interface{}{"collectionId": tt.wantCollectionID}}; !reflect.DeepEqual(sq["from"], want) {
+			t.Errorf("%s: from = %v, want %v", tt.collection, sq["from"], want)
 		}
 	}
 }

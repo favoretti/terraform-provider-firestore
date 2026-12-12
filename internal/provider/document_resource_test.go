@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"testing"
 
@@ -31,21 +30,17 @@ func docState(t *testing.T, m DocumentResourceModel) tfsdk.State {
 // instead of being cut at '#' / '?' or rejected for '%'.
 func TestDocumentResource_Delete_EscapesDocumentID(t *testing.T) {
 	for _, id := range []string{"user#1", "a?b", "50%off", "with space"} {
-		var gotPath string
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			gotPath = r.URL.Path
-		}))
-		r := &DocumentResource{client: newTestClient(server)}
+		var rec recorded
+		r := &DocumentResource{client: fakeFirestore(t, http.StatusOK, `{}`, &rec)}
 		st := docState(t, DocumentResourceModel{Collection: types.StringValue("users/u1/orders"), DocumentID: types.StringValue(id)})
 		resp := &resource.DeleteResponse{State: st}
 		r.Delete(context.Background(), resource.DeleteRequest{State: st}, resp)
-		server.Close()
 
 		if resp.Diagnostics.HasError() {
 			t.Fatalf("%s: unexpected diags: %v", id, resp.Diagnostics)
 		}
-		if want := "/v1/projects/test-project/databases/(default)/documents/users/u1/orders/" + id; gotPath != want {
-			t.Errorf("%s: path = %q, want %q", id, gotPath, want)
+		if want := "/v1/projects/test-project/databases/(default)/documents/users/u1/orders/" + id; rec.Path != want {
+			t.Errorf("%s: path = %q, want %q", id, rec.Path, want)
 		}
 	}
 }
@@ -63,16 +58,15 @@ func TestDocumentResource_Read_FieldsFormatting(t *testing.T) {
 		{"drift replaces fields", "Bob", `{"age":30,"name":"Bob"}`},
 	}
 	for _, tt := range tests {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			json.NewEncoder(w).Encode(firestoreDocumentResponse(
-				"projects/test-project/databases/(default)/documents/users/user-123",
-				map[string]interface{}{
-					"name": map[string]interface{}{"stringValue": tt.name},
-					"age":  map[string]interface{}{"integerValue": "30"},
-				},
-			))
-		}))
-		r := &DocumentResource{client: newTestClient(server)}
+		var rec recorded
+		body, _ := json.Marshal(firestoreDocumentResponse(
+			"projects/test-project/databases/(default)/documents/users/user-123",
+			map[string]interface{}{
+				"name": map[string]interface{}{"stringValue": tt.name},
+				"age":  map[string]interface{}{"integerValue": "30"},
+			},
+		))
+		r := &DocumentResource{client: fakeFirestore(t, http.StatusOK, string(body), &rec)}
 		st := docState(t, DocumentResourceModel{
 			Collection: types.StringValue("users"),
 			DocumentID: types.StringValue("user-123"),
@@ -80,7 +74,6 @@ func TestDocumentResource_Read_FieldsFormatting(t *testing.T) {
 		})
 		resp := &resource.ReadResponse{State: st}
 		r.Read(context.Background(), resource.ReadRequest{State: st}, resp)
-		server.Close()
 
 		var got DocumentResourceModel
 		resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
@@ -229,54 +222,61 @@ func TestDocumentResource_Update(t *testing.T) {
 }
 
 // Verifies API error statuses fail each operation, except 404 on Read and
-// Delete, where the document is already gone.
+// Delete, where the document is already gone. Also covers invalid `fields`
+// JSON and a 200 response whose body isn't JSON.
 func TestDocumentResource_APIErrors(t *testing.T) {
-	st := docState(t, DocumentResourceModel{
-		Collection: types.StringValue("users"),
-		DocumentID: types.StringValue("user-123"),
-		Fields:     types.StringValue(`{}`),
-	})
-	plan := tfsdk.Plan{Schema: st.Schema, Raw: st.Raw}
 	ctx := context.Background()
-	ops := map[string]func(r *DocumentResource) diag.Diagnostics{
-		"create": func(r *DocumentResource) diag.Diagnostics {
+	ops := map[string]func(r *DocumentResource, st tfsdk.State) diag.Diagnostics{
+		"create": func(r *DocumentResource, st tfsdk.State) diag.Diagnostics {
 			resp := &resource.CreateResponse{State: tfsdk.State{Schema: st.Schema}}
-			r.Create(ctx, resource.CreateRequest{Plan: plan}, resp)
+			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: st.Schema, Raw: st.Raw}}, resp)
 			return resp.Diagnostics
 		},
-		"read": func(r *DocumentResource) diag.Diagnostics {
+		"read": func(r *DocumentResource, st tfsdk.State) diag.Diagnostics {
 			resp := &resource.ReadResponse{State: st}
 			r.Read(ctx, resource.ReadRequest{State: st}, resp)
 			return resp.Diagnostics
 		},
-		"update": func(r *DocumentResource) diag.Diagnostics {
+		"update": func(r *DocumentResource, st tfsdk.State) diag.Diagnostics {
 			resp := &resource.UpdateResponse{State: tfsdk.State{Schema: st.Schema}}
-			r.Update(ctx, resource.UpdateRequest{Plan: plan}, resp)
+			r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: st.Schema, Raw: st.Raw}}, resp)
 			return resp.Diagnostics
 		},
-		"delete": func(r *DocumentResource) diag.Diagnostics {
+		"delete": func(r *DocumentResource, st tfsdk.State) diag.Diagnostics {
 			resp := &resource.DeleteResponse{State: st}
 			r.Delete(ctx, resource.DeleteRequest{State: st}, resp)
 			return resp.Diagnostics
 		},
 	}
+	const apiError = `{"error":{"message":"boom"}}`
 	tests := []struct {
 		op      string
 		status  int
+		body    string
+		fields  string
 		wantErr bool
 	}{
-		{"create", http.StatusConflict, true},
-		{"read", http.StatusForbidden, true},
-		{"read", http.StatusNotFound, false},
-		{"update", http.StatusInternalServerError, true},
-		{"delete", http.StatusForbidden, true},
-		{"delete", http.StatusNotFound, false},
+		{"create", http.StatusConflict, apiError, `{}`, true},
+		{"create", http.StatusOK, aliceDoc("users/user-123"), `{"name": `, true}, // invalid fields JSON
+		{"read", http.StatusForbidden, apiError, `{}`, true},
+		{"read", http.StatusNotFound, apiError, `{}`, false},
+		{"read", http.StatusOK, `not json`, `{}`, true},
+		{"update", http.StatusInternalServerError, apiError, `{}`, true},
+		{"update", http.StatusOK, aliceDoc("users/user-123"), `[1, 2]`, true}, // fields must be an object
+		{"delete", http.StatusForbidden, apiError, `{}`, true},
+		{"delete", http.StatusNotFound, apiError, `{}`, false},
 	}
 	for _, tt := range tests {
 		var rec recorded
-		r := &DocumentResource{client: fakeFirestore(t, tt.status, `{"error":{"message":"boom"}}`, &rec)}
-		if diags := ops[tt.op](r); diags.HasError() != tt.wantErr {
-			t.Errorf("%s with status %d: error = %v, want error = %v", tt.op, tt.status, diags, tt.wantErr)
+		r := &DocumentResource{client: fakeFirestore(t, tt.status, tt.body, &rec)}
+		st := docState(t, DocumentResourceModel{
+			Collection: types.StringValue("users"),
+			DocumentID: types.StringValue("user-123"),
+			Fields:     types.StringValue(tt.fields),
+		})
+		if diags := ops[tt.op](r, st); diags.HasError() != tt.wantErr {
+			t.Errorf("%s with status %d, body %q, fields %q: error = %v, want error = %v",
+				tt.op, tt.status, tt.body, tt.fields, diags, tt.wantErr)
 		}
 	}
 }

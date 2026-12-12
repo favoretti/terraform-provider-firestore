@@ -2,7 +2,6 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -273,7 +272,7 @@ func (d *DocumentsDataSource) Read(ctx context.Context, req datasource.ReadReque
 
 func buildFieldFilter(cond WhereCondition) map[string]interface{} {
 	var value interface{}
-	if err := json.Unmarshal([]byte(cond.Value.ValueString()), &value); err != nil {
+	if err := decodeJSON(cond.Value.ValueString(), &value); err != nil {
 		value = cond.Value.ValueString()
 	}
 	return map[string]interface{}{
