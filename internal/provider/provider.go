@@ -1,9 +1,11 @@
 package provider
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 
@@ -37,6 +39,60 @@ type FirestoreClient struct {
 	HTTPClient *http.Client
 	Project    string
 	Database   string
+}
+
+// target returns the project and database a request should use: the overrides when set,
+// otherwise the provider's. Null and unknown overrides count as unset.
+func (c *FirestoreClient) target(project, database types.String) (string, string) {
+	p, d := c.Project, c.Database
+	if project.ValueString() != "" {
+		p = project.ValueString()
+	}
+	if database.ValueString() != "" {
+		d = database.ValueString()
+	}
+	return p, d
+}
+
+// do sends a request to the Firestore REST API, with body (if non-nil) as JSON, and decodes a
+// 200 response into out (if non-nil). Any other status is an error; the status is also returned
+// so callers can treat 404 specially.
+func (c *FirestoreClient) do(ctx context.Context, method, reqURL string, body, out interface{}) (int, error) {
+	var reqBody []byte
+	if body != nil {
+		var err error
+		if reqBody, err = json.Marshal(body); err != nil {
+			return 0, fmt.Errorf("marshaling request body: %w", err)
+		}
+	}
+	tflog.Debug(ctx, "Firestore request", map[string]interface{}{"method": method, "url": reqURL, "body": string(reqBody)})
+
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return 0, fmt.Errorf("creating request: %w", err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return resp.StatusCode, fmt.Errorf("reading response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, fmt.Errorf("API returned status %d: %s", resp.StatusCode, respBody)
+	}
+	if out != nil {
+		if err := json.Unmarshal(respBody, out); err != nil {
+			return resp.StatusCode, fmt.Errorf("parsing response: %w", err)
+		}
+	}
+	return resp.StatusCode, nil
 }
 
 func New(version string) func() provider.Provider {

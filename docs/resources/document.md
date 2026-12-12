@@ -89,15 +89,15 @@ resource "firestore_document" "log_entry" {
 
 ## Import
 
-Documents can be imported using the full path or short path format:
+Documents can be imported using the document's full resource name (the `name` attribute) or a short path:
 
 ```bash
-# Full format: project/database/collection/document_id
-terraform import firestore_document.example my-project/(default)/users/user-123
+# Full format: projects/PROJECT/databases/DATABASE/documents/COLLECTION/DOCUMENT_ID
+terraform import firestore_document.example 'projects/my-project/databases/(default)/documents/users/user-123'
 
-# Short format (uses provider defaults): collection/document_id
+# Short format (uses provider defaults): COLLECTION/DOCUMENT_ID
 terraform import firestore_document.example users/user-123
 
-# Subcollection format
+# Subcollection, short format
 terraform import firestore_document.example users/user-123/orders/order-001
 ```

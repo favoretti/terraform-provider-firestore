@@ -2,15 +2,12 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 var _ datasource.DataSource = &DocumentDataSource{}
@@ -102,39 +99,12 @@ func (d *DocumentDataSource) Read(ctx context.Context, req datasource.ReadReques
 		return
 	}
 
-	project := d.client.Project
-	if !data.Project.IsNull() && data.Project.ValueString() != "" {
-		project = data.Project.ValueString()
-	}
+	project, database := d.client.target(data.Project, data.Database)
 
-	database := d.client.Database
-	if !data.Database.IsNull() && data.Database.ValueString() != "" {
-		database = data.Database.ValueString()
-	}
-
-	reqURL := fmt.Sprintf("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents/%s/%s",
-		project, database, data.Collection.ValueString(), data.DocumentID.ValueString())
-
-	tflog.Debug(ctx, "Reading Firestore document", map[string]interface{}{
-		"url": reqURL,
-	})
-
-	httpReq, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
-	if err != nil {
-		resp.Diagnostics.AddError("Error creating request", err.Error())
-		return
-	}
-
-	httpResp, err := d.client.HTTPClient.Do(httpReq)
-	if err != nil {
-		resp.Diagnostics.AddError("Error reading document", err.Error())
-		return
-	}
-	defer httpResp.Body.Close()
-
-	respBody, _ := io.ReadAll(httpResp.Body)
-
-	if httpResp.StatusCode == http.StatusNotFound {
+	var doc FirestoreDocument
+	reqURL := documentsURL(project, database, data.Collection.ValueString(), data.DocumentID.ValueString())
+	status, err := d.client.do(ctx, http.MethodGet, reqURL, nil, &doc)
+	if status == http.StatusNotFound {
 		resp.Diagnostics.AddError(
 			"Document not found",
 			fmt.Sprintf("Document %s/%s not found in project %s, database %s",
@@ -142,18 +112,8 @@ func (d *DocumentDataSource) Read(ctx context.Context, req datasource.ReadReques
 		)
 		return
 	}
-
-	if httpResp.StatusCode != http.StatusOK {
-		resp.Diagnostics.AddError(
-			"Error reading document",
-			fmt.Sprintf("API returned status %d: %s", httpResp.StatusCode, string(respBody)),
-		)
-		return
-	}
-
-	var doc FirestoreDocument
-	if err := json.Unmarshal(respBody, &doc); err != nil {
-		resp.Diagnostics.AddError("Error parsing response", err.Error())
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading document", err.Error())
 		return
 	}
 

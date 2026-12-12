@@ -1,13 +1,12 @@
 package provider
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -16,7 +15,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 var _ resource.Resource = &DocumentResource{}
@@ -132,84 +130,25 @@ func (r *DocumentResource) Create(ctx context.Context, req resource.CreateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	project, database := r.client.target(data.Project, data.Database)
 
-	project := r.client.Project
-	if !data.Project.IsNull() && data.Project.ValueString() != "" {
-		project = data.Project.ValueString()
-	}
-
-	database := r.client.Database
-	if !data.Database.IsNull() && data.Database.ValueString() != "" {
-		database = data.Database.ValueString()
-	}
-
-	// Convert JSON fields to Firestore format
 	firestoreFields, err := jsonToFirestoreFields(data.Fields.ValueString())
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid fields JSON", err.Error())
 		return
 	}
 
-	// Build URL
-	baseURL := fmt.Sprintf("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents/%s",
-		project, database, data.Collection.ValueString())
-
-	var reqURL string
-	if !data.DocumentID.IsNull() && data.DocumentID.ValueString() != "" {
-		reqURL = fmt.Sprintf("%s?documentId=%s", baseURL, url.QueryEscape(data.DocumentID.ValueString()))
-	} else {
-		reqURL = baseURL
-	}
-
-	// Create request body
-	body := map[string]interface{}{
-		"fields": firestoreFields,
-	}
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		resp.Diagnostics.AddError("Error marshaling request body", err.Error())
-		return
-	}
-
-	tflog.Debug(ctx, "Creating Firestore document", map[string]interface{}{
-		"url":  reqURL,
-		"body": string(bodyBytes),
-	})
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		resp.Diagnostics.AddError("Error creating request", err.Error())
-		return
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	httpResp, err := r.client.HTTPClient.Do(httpReq)
-	if err != nil {
-		resp.Diagnostics.AddError("Error creating document", err.Error())
-		return
-	}
-	defer httpResp.Body.Close()
-
-	respBody, _ := io.ReadAll(httpResp.Body)
-
-	if httpResp.StatusCode != http.StatusOK {
-		resp.Diagnostics.AddError(
-			"Error creating document",
-			fmt.Sprintf("API returned status %d: %s", httpResp.StatusCode, string(respBody)),
-		)
-		return
+	reqURL := documentsURL(project, database, data.Collection.ValueString())
+	if id := data.DocumentID.ValueString(); id != "" {
+		reqURL += "?documentId=" + url.QueryEscape(id)
 	}
 
 	var doc FirestoreDocument
-	if err := json.Unmarshal(respBody, &doc); err != nil {
-		resp.Diagnostics.AddError("Error parsing response", err.Error())
+	if _, err := r.client.do(ctx, http.MethodPost, reqURL, map[string]interface{}{"fields": firestoreFields}, &doc); err != nil {
+		resp.Diagnostics.AddError("Error creating document", err.Error())
 		return
 	}
 
-	// Extract document ID from name
-	docID := extractDocumentID(doc.Name)
-
-	// Convert Firestore fields back to JSON
 	fieldsJSON, err := firestoreFieldsToJSON(doc.Fields)
 	if err != nil {
 		resp.Diagnostics.AddError("Error converting fields", err.Error())
@@ -218,9 +157,11 @@ func (r *DocumentResource) Create(ctx context.Context, req resource.CreateReques
 
 	data.Project = types.StringValue(project)
 	data.Database = types.StringValue(database)
-	data.DocumentID = types.StringValue(docID)
+	data.DocumentID = types.StringValue(extractDocumentID(doc.Name))
 	data.Name = types.StringValue(doc.Name)
-	data.Fields = types.StringValue(fieldsJSON)
+	if !sameJSON(data.Fields.ValueString(), fieldsJSON) {
+		data.Fields = types.StringValue(fieldsJSON)
+	}
 	data.CreateTime = types.StringValue(doc.CreateTime)
 	data.UpdateTime = types.StringValue(doc.UpdateTime)
 
@@ -233,55 +174,17 @@ func (r *DocumentResource) Read(ctx context.Context, req resource.ReadRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	project, database := r.client.target(data.Project, data.Database)
 
-	project := r.client.Project
-	if !data.Project.IsNull() && data.Project.ValueString() != "" {
-		project = data.Project.ValueString()
-	}
-
-	database := r.client.Database
-	if !data.Database.IsNull() && data.Database.ValueString() != "" {
-		database = data.Database.ValueString()
-	}
-
-	reqURL := fmt.Sprintf("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents/%s/%s",
-		project, database, data.Collection.ValueString(), data.DocumentID.ValueString())
-
-	tflog.Debug(ctx, "Reading Firestore document", map[string]interface{}{
-		"url": reqURL,
-	})
-
-	httpReq, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
-	if err != nil {
-		resp.Diagnostics.AddError("Error creating request", err.Error())
-		return
-	}
-
-	httpResp, err := r.client.HTTPClient.Do(httpReq)
-	if err != nil {
-		resp.Diagnostics.AddError("Error reading document", err.Error())
-		return
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode == http.StatusNotFound {
+	var doc FirestoreDocument
+	reqURL := documentsURL(project, database, data.Collection.ValueString(), data.DocumentID.ValueString())
+	status, err := r.client.do(ctx, http.MethodGet, reqURL, nil, &doc)
+	if status == http.StatusNotFound {
 		resp.State.RemoveResource(ctx)
 		return
 	}
-
-	respBody, _ := io.ReadAll(httpResp.Body)
-
-	if httpResp.StatusCode != http.StatusOK {
-		resp.Diagnostics.AddError(
-			"Error reading document",
-			fmt.Sprintf("API returned status %d: %s", httpResp.StatusCode, string(respBody)),
-		)
-		return
-	}
-
-	var doc FirestoreDocument
-	if err := json.Unmarshal(respBody, &doc); err != nil {
-		resp.Diagnostics.AddError("Error parsing response", err.Error())
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading document", err.Error())
 		return
 	}
 
@@ -294,7 +197,9 @@ func (r *DocumentResource) Read(ctx context.Context, req resource.ReadRequest, r
 	data.Project = types.StringValue(project)
 	data.Database = types.StringValue(database)
 	data.Name = types.StringValue(doc.Name)
-	data.Fields = types.StringValue(fieldsJSON)
+	if !sameJSON(data.Fields.ValueString(), fieldsJSON) {
+		data.Fields = types.StringValue(fieldsJSON)
+	}
 	data.CreateTime = types.StringValue(doc.CreateTime)
 	data.UpdateTime = types.StringValue(doc.UpdateTime)
 
@@ -307,16 +212,7 @@ func (r *DocumentResource) Update(ctx context.Context, req resource.UpdateReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-
-	project := r.client.Project
-	if !data.Project.IsNull() && data.Project.ValueString() != "" {
-		project = data.Project.ValueString()
-	}
-
-	database := r.client.Database
-	if !data.Database.IsNull() && data.Database.ValueString() != "" {
-		database = data.Database.ValueString()
-	}
+	project, database := r.client.target(data.Project, data.Database)
 
 	firestoreFields, err := jsonToFirestoreFields(data.Fields.ValueString())
 	if err != nil {
@@ -324,50 +220,10 @@ func (r *DocumentResource) Update(ctx context.Context, req resource.UpdateReques
 		return
 	}
 
-	reqURL := fmt.Sprintf("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents/%s/%s",
-		project, database, data.Collection.ValueString(), data.DocumentID.ValueString())
-
-	body := map[string]interface{}{
-		"fields": firestoreFields,
-	}
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		resp.Diagnostics.AddError("Error marshaling request body", err.Error())
-		return
-	}
-
-	tflog.Debug(ctx, "Updating Firestore document", map[string]interface{}{
-		"url":  reqURL,
-		"body": string(bodyBytes),
-	})
-
-	httpReq, err := http.NewRequestWithContext(ctx, "PATCH", reqURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		resp.Diagnostics.AddError("Error creating request", err.Error())
-		return
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	httpResp, err := r.client.HTTPClient.Do(httpReq)
-	if err != nil {
-		resp.Diagnostics.AddError("Error updating document", err.Error())
-		return
-	}
-	defer httpResp.Body.Close()
-
-	respBody, _ := io.ReadAll(httpResp.Body)
-
-	if httpResp.StatusCode != http.StatusOK {
-		resp.Diagnostics.AddError(
-			"Error updating document",
-			fmt.Sprintf("API returned status %d: %s", httpResp.StatusCode, string(respBody)),
-		)
-		return
-	}
-
 	var doc FirestoreDocument
-	if err := json.Unmarshal(respBody, &doc); err != nil {
-		resp.Diagnostics.AddError("Error parsing response", err.Error())
+	reqURL := documentsURL(project, database, data.Collection.ValueString(), data.DocumentID.ValueString())
+	if _, err := r.client.do(ctx, http.MethodPatch, reqURL, map[string]interface{}{"fields": firestoreFields}, &doc); err != nil {
+		resp.Diagnostics.AddError("Error updating document", err.Error())
 		return
 	}
 
@@ -380,7 +236,9 @@ func (r *DocumentResource) Update(ctx context.Context, req resource.UpdateReques
 	data.Project = types.StringValue(project)
 	data.Database = types.StringValue(database)
 	data.Name = types.StringValue(doc.Name)
-	data.Fields = types.StringValue(fieldsJSON)
+	if !sameJSON(data.Fields.ValueString(), fieldsJSON) {
+		data.Fields = types.StringValue(fieldsJSON)
+	}
 	data.UpdateTime = types.StringValue(doc.UpdateTime)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -392,73 +250,38 @@ func (r *DocumentResource) Delete(ctx context.Context, req resource.DeleteReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	project, database := r.client.target(data.Project, data.Database)
 
-	project := r.client.Project
-	if !data.Project.IsNull() && data.Project.ValueString() != "" {
-		project = data.Project.ValueString()
-	}
-
-	database := r.client.Database
-	if !data.Database.IsNull() && data.Database.ValueString() != "" {
-		database = data.Database.ValueString()
-	}
-
-	reqURL := fmt.Sprintf("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents/%s/%s",
-		project, database, data.Collection.ValueString(), data.DocumentID.ValueString())
-
-	tflog.Debug(ctx, "Deleting Firestore document", map[string]interface{}{
-		"url": reqURL,
-	})
-
-	httpReq, err := http.NewRequestWithContext(ctx, "DELETE", reqURL, nil)
-	if err != nil {
-		resp.Diagnostics.AddError("Error creating request", err.Error())
-		return
-	}
-
-	httpResp, err := r.client.HTTPClient.Do(httpReq)
-	if err != nil {
+	reqURL := documentsURL(project, database, data.Collection.ValueString(), data.DocumentID.ValueString())
+	// 404 means the document is already gone.
+	if status, err := r.client.do(ctx, http.MethodDelete, reqURL, nil, nil); err != nil && status != http.StatusNotFound {
 		resp.Diagnostics.AddError("Error deleting document", err.Error())
-		return
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode != http.StatusOK && httpResp.StatusCode != http.StatusNotFound {
-		respBody, _ := io.ReadAll(httpResp.Body)
-		resp.Diagnostics.AddError(
-			"Error deleting document",
-			fmt.Sprintf("API returned status %d: %s", httpResp.StatusCode, string(respBody)),
-		)
-		return
 	}
 }
 
 func (r *DocumentResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	// Import format: project/database/collection/document_id
-	// or: collection/document_id (uses provider defaults)
-	parts := strings.Split(req.ID, "/")
+	// Full form is the document's `name`: projects/P/databases/D/documents/collection.../document_id.
+	// Anything else is collection.../document_id with provider defaults. Counting segments can't tell
+	// the two apart, since both always have an even number of them.
+	id := req.ID
+	if p := strings.SplitN(id, "/", 6); len(p) == 6 && p[0] == "projects" && p[2] == "databases" && p[4] == "documents" {
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("project"), p[1])...)
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("database"), p[3])...)
+		id = p[5]
+	}
 
-	if len(parts) < 2 {
+	// A document path has an even number of segments: collection/doc[/collection/doc...].
+	i := strings.LastIndex(id, "/")
+	if i <= 0 || i == len(id)-1 || strings.Count(id, "/")%2 == 0 {
 		resp.Diagnostics.AddError(
 			"Invalid import ID",
-			"Import ID must be in format: project/database/collection/document_id or collection/document_id",
+			"Import ID must be the document's full name (projects/PROJECT/databases/DATABASE/documents/COLLECTION/DOCUMENT_ID) "+
+				"or COLLECTION/DOCUMENT_ID, where COLLECTION may be a subcollection path such as users/u1/orders. Got: "+req.ID,
 		)
 		return
 	}
-
-	if len(parts) >= 4 {
-		// Full format: project/database/collection.../document_id
-		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("project"), parts[0])...)
-		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("database"), parts[1])...)
-		collection := strings.Join(parts[2:len(parts)-1], "/")
-		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("collection"), collection)...)
-		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("document_id"), parts[len(parts)-1])...)
-	} else {
-		// Short format: collection/document_id
-		collection := strings.Join(parts[:len(parts)-1], "/")
-		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("collection"), collection)...)
-		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("document_id"), parts[len(parts)-1])...)
-	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("collection"), id[:i])...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("document_id"), id[i+1:])...)
 }
 
 // FirestoreDocument represents a Firestore document response
@@ -469,13 +292,27 @@ type FirestoreDocument struct {
 	UpdateTime string                 `json:"updateTime"`
 }
 
+// documentsURL returns the REST URL of a path below the database's documents root.
+// Each segment is escaped so IDs containing '#', '?' or '%' stay part of the path.
+func documentsURL(project, database string, paths ...string) string {
+	u := fmt.Sprintf("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents", project, database)
+	for _, p := range paths {
+		for _, seg := range strings.Split(p, "/") {
+			u += "/" + url.PathEscape(seg)
+		}
+	}
+	return u
+}
+
+// sameJSON reports whether two JSON strings hold the same data, ignoring formatting and key order.
+func sameJSON(a, b string) bool {
+	var x, y interface{}
+	return json.Unmarshal([]byte(a), &x) == nil && json.Unmarshal([]byte(b), &y) == nil && reflect.DeepEqual(x, y)
+}
+
 // extractDocumentID extracts the document ID from the full resource name
 func extractDocumentID(name string) string {
-	parts := strings.Split(name, "/")
-	if len(parts) > 0 {
-		return parts[len(parts)-1]
-	}
-	return name
+	return name[strings.LastIndex(name, "/")+1:]
 }
 
 // jsonToFirestoreFields converts a JSON string to Firestore field format
