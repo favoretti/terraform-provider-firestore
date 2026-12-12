@@ -1,19 +1,16 @@
 package provider
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
-	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 var _ datasource.DataSource = &DocumentsDataSource{}
@@ -66,6 +63,22 @@ func (d *DocumentsDataSource) Metadata(ctx context.Context, req datasource.Metad
 }
 
 func (d *DocumentsDataSource) Schema(ctx context.Context, req datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	// One condition, shared by the top-level where block and the one inside where_group.
+	whereAttributes := map[string]schema.Attribute{
+		"field": schema.StringAttribute{
+			Description: "The field path to filter on.",
+			Required:    true,
+		},
+		"operator": schema.StringAttribute{
+			Description: "The operator (EQUAL, NOT_EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL, ARRAY_CONTAINS, IN, ARRAY_CONTAINS_ANY, NOT_IN).",
+			Required:    true,
+		},
+		"value": schema.StringAttribute{
+			Description: "The value to compare against (JSON encoded).",
+			Required:    true,
+		},
+	}
+
 	resp.Schema = schema.Schema{
 		Description: "Lists Firestore documents in a collection.",
 		Attributes: map[string]schema.Attribute{
@@ -116,23 +129,8 @@ func (d *DocumentsDataSource) Schema(ctx context.Context, req datasource.SchemaR
 		},
 		Blocks: map[string]schema.Block{
 			"where": schema.ListNestedBlock{
-				Description: "Filter conditions for the query.",
-				NestedObject: schema.NestedBlockObject{
-					Attributes: map[string]schema.Attribute{
-						"field": schema.StringAttribute{
-							Description: "The field path to filter on.",
-							Required:    true,
-						},
-						"operator": schema.StringAttribute{
-							Description: "The operator (EQUAL, NOT_EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL, ARRAY_CONTAINS, IN, ARRAY_CONTAINS_ANY, NOT_IN).",
-							Required:    true,
-						},
-						"value": schema.StringAttribute{
-							Description: "The value to compare against (JSON encoded).",
-							Required:    true,
-						},
-					},
-				},
+				Description:  "Filter conditions for the query.",
+				NestedObject: schema.NestedBlockObject{Attributes: whereAttributes},
 			},
 			"where_group": schema.ListNestedBlock{
 				Description: "A group of filter conditions combined with their own operator. Use this to nest AND/OR logic (e.g., status = active AND (role = admin OR role = editor)).",
@@ -145,23 +143,8 @@ func (d *DocumentsDataSource) Schema(ctx context.Context, req datasource.SchemaR
 					},
 					Blocks: map[string]schema.Block{
 						"where": schema.ListNestedBlock{
-							Description: "Filter conditions within this group.",
-							NestedObject: schema.NestedBlockObject{
-								Attributes: map[string]schema.Attribute{
-									"field": schema.StringAttribute{
-										Description: "The field path to filter on.",
-										Required:    true,
-									},
-									"operator": schema.StringAttribute{
-										Description: "The operator (EQUAL, NOT_EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL, ARRAY_CONTAINS, IN, ARRAY_CONTAINS_ANY, NOT_IN).",
-										Required:    true,
-									},
-									"value": schema.StringAttribute{
-										Description: "The value to compare against (JSON encoded).",
-										Required:    true,
-									},
-								},
-							},
+							Description:  "Filter conditions within this group.",
+							NestedObject: schema.NestedBlockObject{Attributes: whereAttributes},
 						},
 					},
 				},
@@ -209,15 +192,7 @@ func (d *DocumentsDataSource) Read(ctx context.Context, req datasource.ReadReque
 		return
 	}
 
-	project := d.client.Project
-	if !data.Project.IsNull() && data.Project.ValueString() != "" {
-		project = data.Project.ValueString()
-	}
-
-	database := d.client.Database
-	if !data.Database.IsNull() && data.Database.ValueString() != "" {
-		database = data.Database.ValueString()
-	}
+	project, database := d.client.target(data.Project, data.Database)
 
 	// Parse where conditions
 	var whereConditions []WhereCondition
@@ -272,118 +247,32 @@ func (d *DocumentsDataSource) Read(ctx context.Context, req datasource.ReadReque
 		}
 	}
 
-	// Build structured query
-	hasFilters := len(whereConditions) > 0 || len(whereGroups) > 0 || len(orderByConditions) > 0 || !data.Limit.IsNull()
-
-	var documents []DocumentResult
-	var diags diag.Diagnostics
-
-	if hasFilters {
-		documents, diags = d.runStructuredQuery(ctx, project, database, data.Collection.ValueString(),
-			whereConditions, whereGroups, orderByConditions, data.Limit, filterOperator)
-	} else {
-		documents, diags = d.listDocuments(ctx, project, database, data.Collection.ValueString())
-	}
+	// A query returns every match in one response, unlike the paged list endpoint.
+	documents, diags := d.runStructuredQuery(ctx, project, database, data.Collection.ValueString(),
+		whereConditions, whereGroups, orderByConditions, data.Limit, filterOperator)
 
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	// Convert to types.List
-	docObjects := make([]attr.Value, len(documents))
-	for i, doc := range documents {
-		docObjects[i] = types.ObjectValueMust(
-			map[string]attr.Type{
-				"document_id": types.StringType,
-				"fields":      types.StringType,
-				"create_time": types.StringType,
-				"update_time": types.StringType,
-			},
-			map[string]attr.Value{
-				"document_id": doc.DocumentID,
-				"fields":      doc.Fields,
-				"create_time": doc.CreateTime,
-				"update_time": doc.UpdateTime,
-			},
-		)
+	data.Documents, diags = types.ListValueFrom(ctx, types.ObjectType{AttrTypes: map[string]attr.Type{
+		"document_id": types.StringType,
+		"fields":      types.StringType,
+		"create_time": types.StringType,
+		"update_time": types.StringType,
+	}}, documents)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-
-	data.Documents = types.ListValueMust(
-		types.ObjectType{
-			AttrTypes: map[string]attr.Type{
-				"document_id": types.StringType,
-				"fields":      types.StringType,
-				"create_time": types.StringType,
-				"update_time": types.StringType,
-			},
-		},
-		docObjects,
-	)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (d *DocumentsDataSource) listDocuments(ctx context.Context, project, database, collection string) ([]DocumentResult, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
-	reqURL := fmt.Sprintf("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents/%s",
-		project, database, collection)
-
-	tflog.Debug(ctx, "Listing Firestore documents", map[string]interface{}{
-		"url": reqURL,
-	})
-
-	httpReq, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
-	if err != nil {
-		diags.AddError("Error creating request", err.Error())
-		return nil, diags
-	}
-
-	httpResp, err := d.client.HTTPClient.Do(httpReq)
-	if err != nil {
-		diags.AddError("Error listing documents", err.Error())
-		return nil, diags
-	}
-	defer httpResp.Body.Close()
-
-	respBody, _ := io.ReadAll(httpResp.Body)
-
-	if httpResp.StatusCode != http.StatusOK {
-		diags.AddError("API error", fmt.Sprintf("API returned status %d: %s", httpResp.StatusCode, string(respBody)))
-		return nil, diags
-	}
-
-	var listResp struct {
-		Documents []FirestoreDocument `json:"documents"`
-	}
-	if err := json.Unmarshal(respBody, &listResp); err != nil {
-		diags.AddError("Error parsing response", err.Error())
-		return nil, diags
-	}
-
-	documents := make([]DocumentResult, len(listResp.Documents))
-	for i, doc := range listResp.Documents {
-		fieldsJSON, err := firestoreFieldsToJSON(doc.Fields)
-		if err != nil {
-			diags.AddError("Error converting fields", err.Error())
-			return nil, diags
-		}
-
-		documents[i] = DocumentResult{
-			DocumentID: types.StringValue(extractDocumentID(doc.Name)),
-			Fields:     types.StringValue(fieldsJSON),
-			CreateTime: types.StringValue(doc.CreateTime),
-			UpdateTime: types.StringValue(doc.UpdateTime),
-		}
-	}
-
-	return documents, diags
-}
-
 func buildFieldFilter(cond WhereCondition) map[string]interface{} {
 	var value interface{}
-	if err := json.Unmarshal([]byte(cond.Value.ValueString()), &value); err != nil {
+	if err := decodeJSON(cond.Value.ValueString(), &value); err != nil {
 		value = cond.Value.ValueString()
 	}
 	return map[string]interface{}{
@@ -403,8 +292,12 @@ func (d *DocumentsDataSource) runStructuredQuery(ctx context.Context, project, d
 
 	var diags diag.Diagnostics
 
-	reqURL := fmt.Sprintf("https://firestore.googleapis.com/v1/projects/%s/databases/%s/documents:runQuery",
-		project, database)
+	// A subcollection is queried from its parent document: "users/u1/orders" -> documents/users/u1:runQuery, collectionId "orders".
+	reqURL := documentsURL(project, database) + ":runQuery"
+	if i := strings.LastIndex(collection, "/"); i >= 0 {
+		reqURL = documentsURL(project, database, collection[:i]) + ":runQuery"
+		collection = collection[i+1:]
+	}
 
 	// Build structured query
 	query := map[string]interface{}{
@@ -482,53 +375,15 @@ func (d *DocumentsDataSource) runStructuredQuery(ctx context.Context, project, d
 		query["limit"] = limit.ValueInt64()
 	}
 
-	body := map[string]interface{}{
-		"structuredQuery": query,
+	var queryResp []struct {
+		Document *FirestoreDocument `json:"document"`
 	}
-
-	bodyBytes, err := json.Marshal(body)
-	if err != nil {
-		diags.AddError("Error marshaling query", err.Error())
-		return nil, diags
-	}
-
-	tflog.Debug(ctx, "Running Firestore query", map[string]interface{}{
-		"url":  reqURL,
-		"body": string(bodyBytes),
-	})
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", reqURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		diags.AddError("Error creating request", err.Error())
-		return nil, diags
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	httpResp, err := d.client.HTTPClient.Do(httpReq)
-	if err != nil {
+	if _, err := d.client.do(ctx, http.MethodPost, reqURL, map[string]interface{}{"structuredQuery": query}, &queryResp); err != nil {
 		diags.AddError("Error running query", err.Error())
 		return nil, diags
 	}
-	defer httpResp.Body.Close()
 
-	respBody, _ := io.ReadAll(httpResp.Body)
-
-	if httpResp.StatusCode != http.StatusOK {
-		diags.AddError("API error", fmt.Sprintf("API returned status %d: %s", httpResp.StatusCode, string(respBody)))
-		return nil, diags
-	}
-
-	var queryResp []struct {
-		Document       *FirestoreDocument `json:"document"`
-		ReadTime       string             `json:"readTime"`
-		SkippedResults int                `json:"skippedResults"`
-	}
-	if err := json.Unmarshal(respBody, &queryResp); err != nil {
-		diags.AddError("Error parsing response", err.Error())
-		return nil, diags
-	}
-
-	var documents []DocumentResult
+	documents := []DocumentResult{} // non-nil, so no matches gives an empty list rather than null
 	for _, result := range queryResp {
 		if result.Document == nil {
 			continue

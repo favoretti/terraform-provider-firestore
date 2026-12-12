@@ -2,7 +2,10 @@ package provider
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
 // Verifies extractDocumentID correctly extracts the last path segment from
@@ -380,6 +383,37 @@ func TestJsonToFirestoreFields_InvalidJSON(t *testing.T) {
 	_, err := jsonToFirestoreFields("not-json")
 	if err == nil {
 		t.Error("expected error for invalid JSON, got nil")
+	}
+}
+
+// Verifies numbers keep every digit on the way to Firestore, in fields and in
+// where values. Decoding as float64 turned 1234567890123456789 into ...768
+// without any error. Also checks trailing data after the JSON is still rejected.
+func TestJsonToFirestoreFields_ExactNumbers(t *testing.T) {
+	got, err := jsonToFirestoreFields(`{"id": 1234567890123456789, "n": -42, "price": 19.99}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]interface{}{
+		"id":    map[string]interface{}{"integerValue": "1234567890123456789"},
+		"n":     map[string]interface{}{"integerValue": "-42"},
+		"price": map[string]interface{}{"doubleValue": 19.99},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("fields = %v, want %v", got, want)
+	}
+
+	filter := buildFieldFilter(WhereCondition{
+		Field:    types.StringValue("id"),
+		Operator: types.StringValue("EQUAL"),
+		Value:    types.StringValue("1234567890123456789"),
+	})
+	if v := filter["fieldFilter"].(map[string]interface{})["value"]; !reflect.DeepEqual(v, want["id"]) {
+		t.Errorf("where value = %v, want %v", v, want["id"])
+	}
+
+	if _, err := jsonToFirestoreFields(`{"a": 1} {"b": 2}`); err == nil {
+		t.Error("expected error for trailing data after the JSON object")
 	}
 }
 

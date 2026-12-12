@@ -1,566 +1,337 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"strings"
+	"reflect"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
 
-// --- Create ---
+// docState builds document resource state from a model, so tests can call the real CRUD methods.
+func docState(t *testing.T, m DocumentResourceModel) tfsdk.State {
+	t.Helper()
+	var sr resource.SchemaResponse
+	(&DocumentResource{}).Schema(context.Background(), resource.SchemaRequest{}, &sr)
+	s := tfsdk.State{Schema: sr.Schema}
+	if diags := s.Set(context.Background(), &m); diags.HasError() {
+		t.Fatalf("building state: %v", diags)
+	}
+	return s
+}
 
-// Verifies creating a document with an explicit ID sends a POST request to the
-// correct collection path with a documentId query parameter, submits Firestore-
-// formatted fields in the request body, and parses the response document ID and
-// timestamps correctly.
-func TestDocumentResource_Create_WithExplicitID(t *testing.T) {
-	var capturedMethod string
-	var capturedPath string
-	var capturedQuery string
-	var capturedBody map[string]interface{}
+// Verifies document IDs with URL-special characters reach Firestore intact
+// instead of being cut at '#' / '?' or rejected for '%'.
+func TestDocumentResource_Delete_EscapesDocumentID(t *testing.T) {
+	for _, id := range []string{"user#1", "a?b", "50%off", "with space"} {
+		var rec recorded
+		r := &DocumentResource{client: fakeFirestore(t, http.StatusOK, `{}`, &rec)}
+		st := docState(t, DocumentResourceModel{Collection: types.StringValue("users/u1/orders"), DocumentID: types.StringValue(id)})
+		resp := &resource.DeleteResponse{State: st}
+		r.Delete(context.Background(), resource.DeleteRequest{State: st}, resp)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedMethod = r.Method
-		capturedPath = r.URL.Path
-		capturedQuery = r.URL.RawQuery
-		body, _ := io.ReadAll(r.Body)
-		json.Unmarshal(body, &capturedBody)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: unexpected diags: %v", id, resp.Diagnostics)
+		}
+		if want := "/v1/projects/test-project/databases/(default)/documents/users/u1/orders/" + id; rec.Path != want {
+			t.Errorf("%s: path = %q, want %q", id, rec.Path, want)
+		}
+	}
+}
 
-		resp := firestoreDocumentResponse(
+// Verifies Read keeps the user's formatting of fields when the data is the same
+// (no permanent diff for heredoc/file() JSON) and reports real drift.
+func TestDocumentResource_Read_FieldsFormatting(t *testing.T) {
+	pretty := "{\n  \"name\": \"Alice\",\n  \"age\": 30\n}"
+	tests := []struct {
+		desc   string
+		name   string
+		wantFn string
+	}{
+		{"same data keeps user formatting", "Alice", pretty},
+		{"drift replaces fields", "Bob", `{"age":30,"name":"Bob"}`},
+	}
+	for _, tt := range tests {
+		var rec recorded
+		body, _ := json.Marshal(firestoreDocumentResponse(
 			"projects/test-project/databases/(default)/documents/users/user-123",
 			map[string]interface{}{
-				"name":  map[string]interface{}{"stringValue": "Alice"},
-				"email": map[string]interface{}{"stringValue": "alice@example.com"},
+				"name": map[string]interface{}{"stringValue": tt.name},
+				"age":  map[string]interface{}{"integerValue": "30"},
 			},
-		)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
+		))
+		r := &DocumentResource{client: fakeFirestore(t, http.StatusOK, string(body), &rec)}
+		st := docState(t, DocumentResourceModel{
+			Collection: types.StringValue("users"),
+			DocumentID: types.StringValue("user-123"),
+			Fields:     types.StringValue(pretty),
+		})
+		resp := &resource.ReadResponse{State: st}
+		r.Read(context.Background(), resource.ReadRequest{State: st}, resp)
 
-	r := &DocumentResource{client: newTestClient(server)}
-
-	// Simulate a create by calling the HTTP logic directly.
-	// We test the URL construction and request body by examining captured values.
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users?documentId=user-123"
-
-	firestoreFields, err := jsonToFirestoreFields(`{"name":"Alice","email":"alice@example.com"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	bodyMap := map[string]interface{}{"fields": firestoreFields}
-	bodyBytes, _ := json.Marshal(bodyMap)
-
-	httpReq, _ := http.NewRequest("POST", reqURL, strings.NewReader(string(bodyBytes)))
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpResp, err := r.client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatalf("request error: %v", err)
-	}
-	defer httpResp.Body.Close()
-
-	if capturedMethod != "POST" {
-		t.Errorf("method = %s, want POST", capturedMethod)
-	}
-	if capturedPath != "/v1/projects/test-project/databases/(default)/documents/users" {
-		t.Errorf("path = %s", capturedPath)
-	}
-	if !strings.Contains(capturedQuery, "documentId=user-123") {
-		t.Errorf("query = %s, want documentId=user-123", capturedQuery)
-	}
-
-	// Verify request body has Firestore-formatted fields
-	fields := capturedBody["fields"].(map[string]interface{})
-	nameField := fields["name"].(map[string]interface{})
-	if nameField["stringValue"] != "Alice" {
-		t.Errorf("name = %v, want Alice", nameField)
-	}
-
-	// Verify response parsing
-	respBody, _ := io.ReadAll(httpResp.Body)
-	var doc FirestoreDocument
-	json.Unmarshal(respBody, &doc)
-
-	if extractDocumentID(doc.Name) != "user-123" {
-		t.Errorf("document_id = %s, want user-123", extractDocumentID(doc.Name))
-	}
-	if doc.CreateTime != "2024-01-01T00:00:00Z" {
-		t.Errorf("createTime = %s", doc.CreateTime)
+		var got DocumentResourceModel
+		resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: unexpected diags: %v", tt.desc, resp.Diagnostics)
+		}
+		if got.Fields.ValueString() != tt.wantFn {
+			t.Errorf("%s: fields = %q, want %q", tt.desc, got.Fields.ValueString(), tt.wantFn)
+		}
 	}
 }
 
-// Verifies creating a document without specifying a document ID sends a POST
-// request with no documentId query parameter and correctly extracts the
-// server-assigned ID from the response.
-func TestDocumentResource_Create_WithAutoGeneratedID(t *testing.T) {
-	var capturedQuery string
+// docPlan is docState as a plan, for Create and Update.
+func docPlan(t *testing.T, m DocumentResourceModel) tfsdk.Plan {
+	s := docState(t, m)
+	return tfsdk.Plan{Schema: s.Schema, Raw: s.Raw}
+}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedQuery = r.URL.RawQuery
-
-		resp := firestoreDocumentResponse(
-			"projects/test-project/databases/(default)/documents/users/auto-generated-id",
-			map[string]interface{}{
-				"name": map[string]interface{}{"stringValue": "Bob"},
-			},
-		)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-
-	// POST without documentId query parameter
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users"
-	body := `{"fields":{"name":{"stringValue":"Bob"}}}`
-
-	httpReq, _ := http.NewRequest("POST", reqURL, strings.NewReader(body))
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
+// Verifies Create posts Firestore-typed fields to the collection, passes
+// documentId only when an ID is configured, and stores the server's ID, name,
+// timestamps and provider defaults.
+func TestDocumentResource_Create(t *testing.T) {
+	tests := []struct {
+		desc       string
+		documentID types.String
+		wantQuery  string
+		respPath   string
+		wantID     string
+	}{
+		{"explicit ID", types.StringValue("user-123"), "documentId=user-123", "users/user-123", "user-123"},
+		{"auto-generated ID", types.StringUnknown(), "", "users/auto-id", "auto-id"},
 	}
-	defer httpResp.Body.Close()
+	for _, tt := range tests {
+		var rec recorded
+		r := &DocumentResource{client: fakeFirestore(t, http.StatusOK, aliceDoc(tt.respPath), &rec)}
+		plan := docPlan(t, DocumentResourceModel{
+			Project:    types.StringUnknown(),
+			Database:   types.StringUnknown(),
+			Collection: types.StringValue("users"),
+			DocumentID: tt.documentID,
+			Fields:     types.StringValue(`{"name": "Alice", "age": 30}`),
+			Name:       types.StringUnknown(),
+			CreateTime: types.StringUnknown(),
+			UpdateTime: types.StringUnknown(),
+		})
+		resp := &resource.CreateResponse{State: tfsdk.State{Schema: plan.Schema}}
+		r.Create(context.Background(), resource.CreateRequest{Plan: plan}, resp)
 
-	// No documentId in query string
-	if strings.Contains(capturedQuery, "documentId") {
-		t.Errorf("expected no documentId in query, got %s", capturedQuery)
-	}
-
-	respBody, _ := io.ReadAll(httpResp.Body)
-	var doc FirestoreDocument
-	json.Unmarshal(respBody, &doc)
-
-	if extractDocumentID(doc.Name) != "auto-generated-id" {
-		t.Errorf("document_id = %s, want auto-generated-id", extractDocumentID(doc.Name))
+		var got DocumentResourceModel
+		resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: unexpected diags: %v", tt.desc, resp.Diagnostics)
+		}
+		if rec.Method != "POST" || rec.Path != "/v1/projects/test-project/databases/(default)/documents/users" || rec.Query != tt.wantQuery {
+			t.Errorf("%s: request = %s %s?%s", tt.desc, rec.Method, rec.Path, rec.Query)
+		}
+		if !reflect.DeepEqual(rec.Body["fields"], aliceFields) {
+			t.Errorf("%s: body fields = %v, want %v", tt.desc, rec.Body["fields"], aliceFields)
+		}
+		want := DocumentResourceModel{
+			Project:    types.StringValue("test-project"),
+			Database:   types.StringValue("(default)"),
+			Collection: types.StringValue("users"),
+			DocumentID: types.StringValue(tt.wantID),
+			Fields:     types.StringValue(`{"name": "Alice", "age": 30}`),
+			Name:       types.StringValue("projects/test-project/databases/(default)/documents/" + tt.respPath),
+			CreateTime: types.StringValue("2024-01-01T00:00:00Z"),
+			UpdateTime: types.StringValue("2024-01-02T00:00:00Z"),
+		}
+		if got != want {
+			t.Errorf("%s: state =\n%+v\nwant\n%+v", tt.desc, got, want)
+		}
 	}
 }
 
-// Verifies that a 409 Conflict response from the Firestore API when creating a
-// document that already exists is correctly surfaced as an error status code.
-func TestDocumentResource_Create_APIError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusConflict)
-		w.Write([]byte(`{"error": {"message": "Document already exists"}}`))
-	}))
-	defer server.Close()
+// Verifies Read uses the resource's project/database overrides, stores the
+// document's name and timestamps, and drops the resource when it is gone.
+func TestDocumentResource_Read(t *testing.T) {
+	var rec recorded
+	r := &DocumentResource{client: fakeFirestore(t, http.StatusOK, aliceDoc("users/user-123"), &rec)}
+	st := docState(t, DocumentResourceModel{
+		Project:    types.StringValue("custom-project"),
+		Database:   types.StringValue("mydb"),
+		Collection: types.StringValue("users"),
+		DocumentID: types.StringValue("user-123"),
+	})
+	resp := &resource.ReadResponse{State: st}
+	r.Read(context.Background(), resource.ReadRequest{State: st}, resp)
 
-	client := newTestClient(server)
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users?documentId=existing"
-	httpReq, _ := http.NewRequest("POST", reqURL, strings.NewReader(`{"fields":{}}`))
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
+	var got DocumentResourceModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
 	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode != http.StatusConflict {
-		t.Errorf("status = %d, want 409", httpResp.StatusCode)
+	if rec.Method != "GET" || rec.Path != "/v1/projects/custom-project/databases/mydb/documents/users/user-123" {
+		t.Errorf("request = %s %s", rec.Method, rec.Path)
 	}
-}
-
-// --- Read ---
-
-// Verifies reading a document sends a GET request to the correct document path,
-// returns HTTP 200, and correctly parses the response fields including string,
-// integer, and array types.
-func TestDocumentResource_Read_Success(t *testing.T) {
-	var capturedMethod string
-	var capturedPath string
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedMethod = r.Method
-		capturedPath = r.URL.Path
-
-		resp := firestoreDocumentResponse(
-			"projects/test-project/databases/(default)/documents/users/user-123",
-			map[string]interface{}{
-				"name":  map[string]interface{}{"stringValue": "Alice"},
-				"age":   map[string]interface{}{"integerValue": "30"},
-				"tags":  map[string]interface{}{"arrayValue": map[string]interface{}{"values": []interface{}{map[string]interface{}{"stringValue": "admin"}}}},
-			},
-		)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users/user-123"
-	httpReq, _ := http.NewRequest("GET", reqURL, nil)
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer httpResp.Body.Close()
-
-	if capturedMethod != "GET" {
-		t.Errorf("method = %s, want GET", capturedMethod)
-	}
-	if capturedPath != "/v1/projects/test-project/databases/(default)/documents/users/user-123" {
-		t.Errorf("path = %s", capturedPath)
-	}
-	if httpResp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", httpResp.StatusCode)
+	if got.Project.ValueString() != "custom-project" || got.Database.ValueString() != "mydb" ||
+		got.Fields.ValueString() != `{"age":30,"name":"Alice"}` ||
+		got.Name.ValueString() != "projects/test-project/databases/(default)/documents/users/user-123" ||
+		got.CreateTime.ValueString() != "2024-01-01T00:00:00Z" || got.UpdateTime.ValueString() != "2024-01-02T00:00:00Z" {
+		t.Errorf("state = %+v", got)
 	}
 
-	respBody, _ := io.ReadAll(httpResp.Body)
-	var doc FirestoreDocument
-	json.Unmarshal(respBody, &doc)
-
-	fieldsJSON, _ := firestoreFieldsToJSON(doc.Fields)
-	var fields map[string]interface{}
-	json.Unmarshal([]byte(fieldsJSON), &fields)
-
-	if fields["name"] != "Alice" {
-		t.Errorf("name = %v, want Alice", fields["name"])
+	// A document deleted outside Terraform is removed from state, not an error.
+	r.client = fakeFirestore(t, http.StatusNotFound, `{"error":{"code":404}}`, &rec)
+	resp = &resource.ReadResponse{State: st}
+	r.Read(context.Background(), resource.ReadRequest{State: st}, resp)
+	if resp.Diagnostics.HasError() || !resp.State.Raw.IsNull() {
+		t.Errorf("404: diags = %v, state null = %v; want no diags and null state", resp.Diagnostics, resp.State.Raw.IsNull())
 	}
 }
 
-// Verifies that reading a non-existent document returns HTTP 404, which the
-// resource uses to remove the document from Terraform state.
-func TestDocumentResource_Read_NotFound(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(`{"error": {"message": "Document not found"}}`))
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users/nonexistent"
-	httpReq, _ := http.NewRequest("GET", reqURL, nil)
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode != http.StatusNotFound {
-		t.Errorf("status = %d, want 404", httpResp.StatusCode)
-	}
-}
-
-// Verifies that reading a document in a subcollection (e.g., users/u1/orders/order-1)
-// constructs the correct nested URL path and extracts the document ID from the
-// final path segment.
-func TestDocumentResource_Read_Subcollection(t *testing.T) {
-	var capturedPath string
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedPath = r.URL.Path
-		resp := firestoreDocumentResponse(
-			"projects/test-project/databases/(default)/documents/users/u1/orders/order-1",
-			map[string]interface{}{
-				"product": map[string]interface{}{"stringValue": "Widget"},
-			},
-		)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users/u1/orders/order-1"
-	httpReq, _ := http.NewRequest("GET", reqURL, nil)
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer httpResp.Body.Close()
-
-	if capturedPath != "/v1/projects/test-project/databases/(default)/documents/users/u1/orders/order-1" {
-		t.Errorf("path = %s", capturedPath)
-	}
-
-	respBody, _ := io.ReadAll(httpResp.Body)
-	var doc FirestoreDocument
-	json.Unmarshal(respBody, &doc)
-
-	if extractDocumentID(doc.Name) != "order-1" {
-		t.Errorf("document_id = %s, want order-1", extractDocumentID(doc.Name))
-	}
-}
-
-// --- Update ---
-
-// Verifies updating a document sends a PATCH request to the correct document
-// path with Firestore-formatted fields in the request body, and that the
-// response fields are correctly parsed back into a JSON string.
+// Verifies Update PATCHes the document with Firestore-typed fields, stores the
+// new update time and keeps the planned create time.
 func TestDocumentResource_Update(t *testing.T) {
-	var capturedMethod string
-	var capturedPath string
-	var capturedBody map[string]interface{}
+	var rec recorded
+	r := &DocumentResource{client: fakeFirestore(t, http.StatusOK, aliceDoc("users/user-123"), &rec)}
+	plan := docPlan(t, DocumentResourceModel{
+		Project:    types.StringValue("test-project"),
+		Database:   types.StringValue("(default)"),
+		Collection: types.StringValue("users"),
+		DocumentID: types.StringValue("user-123"),
+		Fields:     types.StringValue(`{"name":"Alice","age":30}`),
+		Name:       types.StringValue("projects/test-project/databases/(default)/documents/users/user-123"),
+		CreateTime: types.StringValue("2024-01-01T00:00:00Z"),
+		UpdateTime: types.StringUnknown(),
+	})
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: plan.Schema}}
+	r.Update(context.Background(), resource.UpdateRequest{Plan: plan}, resp)
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedMethod = r.Method
-		capturedPath = r.URL.Path
-		body, _ := io.ReadAll(r.Body)
-		json.Unmarshal(body, &capturedBody)
-
-		resp := firestoreDocumentResponse(
-			"projects/test-project/databases/(default)/documents/users/user-123",
-			map[string]interface{}{
-				"name":  map[string]interface{}{"stringValue": "Alice Updated"},
-				"email": map[string]interface{}{"stringValue": "alice-new@example.com"},
-			},
-		)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-
-	firestoreFields, _ := jsonToFirestoreFields(`{"name":"Alice Updated","email":"alice-new@example.com"}`)
-	bodyMap := map[string]interface{}{"fields": firestoreFields}
-	bodyBytes, _ := json.Marshal(bodyMap)
-
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users/user-123"
-	httpReq, _ := http.NewRequest("PATCH", reqURL, strings.NewReader(string(bodyBytes)))
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
+	var got DocumentResourceModel
+	resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diags: %v", resp.Diagnostics)
 	}
-	defer httpResp.Body.Close()
-
-	if capturedMethod != "PATCH" {
-		t.Errorf("method = %s, want PATCH", capturedMethod)
+	if rec.Method != "PATCH" || rec.Path != "/v1/projects/test-project/databases/(default)/documents/users/user-123" {
+		t.Errorf("request = %s %s", rec.Method, rec.Path)
 	}
-	if capturedPath != "/v1/projects/test-project/databases/(default)/documents/users/user-123" {
-		t.Errorf("path = %s", capturedPath)
+	if !reflect.DeepEqual(rec.Body["fields"], aliceFields) {
+		t.Errorf("body fields = %v, want %v", rec.Body["fields"], aliceFields)
 	}
-	if httpResp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", httpResp.StatusCode)
-	}
-
-	fields := capturedBody["fields"].(map[string]interface{})
-	nameField := fields["name"].(map[string]interface{})
-	if nameField["stringValue"] != "Alice Updated" {
-		t.Errorf("name = %v, want Alice Updated", nameField)
-	}
-
-	respBody, _ := io.ReadAll(httpResp.Body)
-	var doc FirestoreDocument
-	json.Unmarshal(respBody, &doc)
-	fieldsJSON, _ := firestoreFieldsToJSON(doc.Fields)
-	var resultFields map[string]interface{}
-	json.Unmarshal([]byte(fieldsJSON), &resultFields)
-	if resultFields["name"] != "Alice Updated" {
-		t.Errorf("response name = %v, want Alice Updated", resultFields["name"])
+	if got.UpdateTime.ValueString() != "2024-01-02T00:00:00Z" || got.CreateTime.ValueString() != "2024-01-01T00:00:00Z" {
+		t.Errorf("create_time = %s, update_time = %s", got.CreateTime, got.UpdateTime)
 	}
 }
 
-// Verifies that a 500 Internal Server Error response from the Firestore API
-// during an update is correctly surfaced as an error status code.
-func TestDocumentResource_Update_APIError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write([]byte(`{"error": {"message": "Internal server error"}}`))
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users/user-123"
-	httpReq, _ := http.NewRequest("PATCH", reqURL, strings.NewReader(`{"fields":{}}`))
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
+// Verifies API error statuses fail each operation, except 404 on Read and
+// Delete, where the document is already gone. Also covers invalid `fields`
+// JSON and a 200 response whose body isn't JSON.
+func TestDocumentResource_APIErrors(t *testing.T) {
+	ctx := context.Background()
+	ops := map[string]func(r *DocumentResource, st tfsdk.State) diag.Diagnostics{
+		"create": func(r *DocumentResource, st tfsdk.State) diag.Diagnostics {
+			resp := &resource.CreateResponse{State: tfsdk.State{Schema: st.Schema}}
+			r.Create(ctx, resource.CreateRequest{Plan: tfsdk.Plan{Schema: st.Schema, Raw: st.Raw}}, resp)
+			return resp.Diagnostics
+		},
+		"read": func(r *DocumentResource, st tfsdk.State) diag.Diagnostics {
+			resp := &resource.ReadResponse{State: st}
+			r.Read(ctx, resource.ReadRequest{State: st}, resp)
+			return resp.Diagnostics
+		},
+		"update": func(r *DocumentResource, st tfsdk.State) diag.Diagnostics {
+			resp := &resource.UpdateResponse{State: tfsdk.State{Schema: st.Schema}}
+			r.Update(ctx, resource.UpdateRequest{Plan: tfsdk.Plan{Schema: st.Schema, Raw: st.Raw}}, resp)
+			return resp.Diagnostics
+		},
+		"delete": func(r *DocumentResource, st tfsdk.State) diag.Diagnostics {
+			resp := &resource.DeleteResponse{State: st}
+			r.Delete(ctx, resource.DeleteRequest{State: st}, resp)
+			return resp.Diagnostics
+		},
 	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode != http.StatusInternalServerError {
-		t.Errorf("status = %d, want 500", httpResp.StatusCode)
+	const apiError = `{"error":{"message":"boom"}}`
+	tests := []struct {
+		op      string
+		status  int
+		body    string
+		fields  string
+		wantErr bool
+	}{
+		{"create", http.StatusConflict, apiError, `{}`, true},
+		{"create", http.StatusOK, aliceDoc("users/user-123"), `{"name": `, true}, // invalid fields JSON
+		{"read", http.StatusForbidden, apiError, `{}`, true},
+		{"read", http.StatusNotFound, apiError, `{}`, false},
+		{"read", http.StatusOK, `not json`, `{}`, true},
+		{"update", http.StatusInternalServerError, apiError, `{}`, true},
+		{"update", http.StatusOK, aliceDoc("users/user-123"), `[1, 2]`, true}, // fields must be an object
+		{"delete", http.StatusForbidden, apiError, `{}`, true},
+		{"delete", http.StatusNotFound, apiError, `{}`, false},
 	}
-}
-
-// --- Delete ---
-
-// Verifies deleting a document sends a DELETE request to the correct document
-// path and returns HTTP 200 on success.
-func TestDocumentResource_Delete(t *testing.T) {
-	var capturedMethod string
-	var capturedPath string
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedMethod = r.Method
-		capturedPath = r.URL.Path
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users/user-123"
-	httpReq, _ := http.NewRequest("DELETE", reqURL, nil)
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer httpResp.Body.Close()
-
-	if capturedMethod != "DELETE" {
-		t.Errorf("method = %s, want DELETE", capturedMethod)
-	}
-	if capturedPath != "/v1/projects/test-project/databases/(default)/documents/users/user-123" {
-		t.Errorf("path = %s", capturedPath)
-	}
-	if httpResp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", httpResp.StatusCode)
-	}
-}
-
-// Verifies that deleting an already-deleted document returns HTTP 404, which
-// the resource treats as a successful deletion (idempotent delete).
-func TestDocumentResource_Delete_NotFound(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Firestore returns 200 or 404 on delete; the resource treats both as success
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users/already-deleted"
-	httpReq, _ := http.NewRequest("DELETE", reqURL, nil)
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer httpResp.Body.Close()
-
-	// The resource code treats 404 on delete as success (not an error)
-	if httpResp.StatusCode != http.StatusNotFound {
-		t.Errorf("status = %d, want 404", httpResp.StatusCode)
-	}
-}
-
-// Verifies that a 403 Forbidden response from the Firestore API during a
-// delete operation is correctly surfaced as an error status code.
-func TestDocumentResource_Delete_APIError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-		w.Write([]byte(`{"error": {"message": "Permission denied"}}`))
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-	reqURL := "https://firestore.googleapis.com/v1/projects/test-project/databases/(default)/documents/users/user-123"
-	httpReq, _ := http.NewRequest("DELETE", reqURL, nil)
-	httpResp, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer httpResp.Body.Close()
-
-	if httpResp.StatusCode != http.StatusForbidden {
-		t.Errorf("status = %d, want 403", httpResp.StatusCode)
+	for _, tt := range tests {
+		var rec recorded
+		r := &DocumentResource{client: fakeFirestore(t, tt.status, tt.body, &rec)}
+		st := docState(t, DocumentResourceModel{
+			Collection: types.StringValue("users"),
+			DocumentID: types.StringValue("user-123"),
+			Fields:     types.StringValue(tt.fields),
+		})
+		if diags := ops[tt.op](r, st); diags.HasError() != tt.wantErr {
+			t.Errorf("%s with status %d, body %q, fields %q: error = %v, want error = %v",
+				tt.op, tt.status, tt.body, tt.fields, diags, tt.wantErr)
+		}
 	}
 }
 
 // --- Import ---
 
-// Verifies the full import format "project/database/collection/document_id"
-// is correctly parsed into its four components.
-func TestDocumentResource_ImportState_FullFormat(t *testing.T) {
-	// Test parsing of "project/database/collection/document_id"
-	parts := strings.Split("my-project/(default)/users/user-123", "/")
-
-	if len(parts) < 4 {
-		t.Fatal("expected at least 4 parts")
+// Verifies ImportState accepts the document's full `name` or a short
+// collection/document_id path (including subcollections), and rejects paths
+// that don't name a document.
+func TestDocumentResource_ImportState(t *testing.T) {
+	tests := []struct {
+		id                                        string
+		project, database, collection, documentID string
+		wantErr                                   bool
+	}{
+		{id: "projects/my-project/databases/(default)/documents/users/user-123",
+			project: "my-project", database: "(default)", collection: "users", documentID: "user-123"},
+		{id: "projects/p/databases/db/documents/users/u1/orders/o1",
+			project: "p", database: "db", collection: "users/u1/orders", documentID: "o1"},
+		{id: "users/user-123", collection: "users", documentID: "user-123"},
+		// Short form of a subcollection document: used to be misread as project=users, database=u1.
+		{id: "users/u1/orders/order-123", collection: "users/u1/orders", documentID: "order-123"},
+		// A collection that happens to be called "projects" is still a short path.
+		{id: "projects/p1/tasks/t1", collection: "projects/p1/tasks", documentID: "t1"},
+		{id: "onlyone", wantErr: true},
+		{id: "users/u1/orders", wantErr: true},
+		{id: "users/", wantErr: true},
+		{id: "/user-123", wantErr: true},
+		{id: "projects/p/databases/db/documents/users", wantErr: true},
 	}
 
-	project := parts[0]
-	database := parts[1]
-	collection := strings.Join(parts[2:len(parts)-1], "/")
-	documentID := parts[len(parts)-1]
+	var sr resource.SchemaResponse
+	(&DocumentResource{}).Schema(context.Background(), resource.SchemaRequest{}, &sr)
+	stateType := sr.Schema.Type().TerraformType(context.Background())
 
-	if project != "my-project" {
-		t.Errorf("project = %s, want my-project", project)
-	}
-	if database != "(default)" {
-		t.Errorf("database = %s, want (default)", database)
-	}
-	if collection != "users" {
-		t.Errorf("collection = %s, want users", collection)
-	}
-	if documentID != "user-123" {
-		t.Errorf("document_id = %s, want user-123", documentID)
-	}
-}
+	for _, tt := range tests {
+		resp := &resource.ImportStateResponse{State: tfsdk.State{Schema: sr.Schema, Raw: tftypes.NewValue(stateType, nil)}}
+		(&DocumentResource{}).ImportState(context.Background(), resource.ImportStateRequest{ID: tt.id}, resp)
 
-// Verifies the full import format with a subcollection path (e.g.,
-// "project/database/users/u1/orders/order-123") correctly extracts the
-// multi-segment collection path and the final document ID.
-func TestDocumentResource_ImportState_FullFormat_Subcollection(t *testing.T) {
-	// Test parsing of "project/database/users/u1/orders/order-123"
-	parts := strings.Split("my-project/(default)/users/u1/orders/order-123", "/")
-
-	project := parts[0]
-	database := parts[1]
-	collection := strings.Join(parts[2:len(parts)-1], "/")
-	documentID := parts[len(parts)-1]
-
-	if project != "my-project" {
-		t.Errorf("project = %s", project)
-	}
-	if database != "(default)" {
-		t.Errorf("database = %s", database)
-	}
-	if collection != "users/u1/orders" {
-		t.Errorf("collection = %s, want users/u1/orders", collection)
-	}
-	if documentID != "order-123" {
-		t.Errorf("document_id = %s, want order-123", documentID)
-	}
-}
-
-// Verifies the short import format "collection/document_id" (which uses
-// provider defaults for project and database) is correctly parsed.
-func TestDocumentResource_ImportState_ShortFormat(t *testing.T) {
-	// Test parsing of "collection/document_id" (uses provider defaults)
-	parts := strings.Split("users/user-123", "/")
-
-	if len(parts) < 2 {
-		t.Fatal("expected at least 2 parts")
-	}
-
-	// Short format: fewer than 4 parts
-	collection := strings.Join(parts[:len(parts)-1], "/")
-	documentID := parts[len(parts)-1]
-
-	if collection != "users" {
-		t.Errorf("collection = %s, want users", collection)
-	}
-	if documentID != "user-123" {
-		t.Errorf("document_id = %s, want user-123", documentID)
-	}
-}
-
-// Verifies the short import format with a subcollection path (e.g.,
-// "users/u1/orders/order-123") correctly extracts the multi-segment collection
-// and final document ID without project/database.
-func TestDocumentResource_ImportState_ShortFormat_Subcollection(t *testing.T) {
-	parts := strings.Split("users/u1/orders/order-123", "/")
-
-	collection := strings.Join(parts[:len(parts)-1], "/")
-	documentID := parts[len(parts)-1]
-
-	if collection != "users/u1/orders" {
-		t.Errorf("collection = %s, want users/u1/orders", collection)
-	}
-	if documentID != "order-123" {
-		t.Errorf("document_id = %s, want order-123", documentID)
-	}
-}
-
-// Verifies that an import ID with only one segment (no "/" separator) is
-// detected as invalid since at least "collection/document_id" is required.
-func TestDocumentResource_ImportState_InvalidFormat(t *testing.T) {
-	parts := strings.Split("onlyone", "/")
-	if len(parts) >= 2 {
-		t.Error("expected fewer than 2 parts for invalid import ID")
+		if tt.wantErr {
+			if !resp.Diagnostics.HasError() {
+				t.Errorf("%s: expected an error", tt.id)
+			}
+			continue
+		}
+		var got DocumentResourceModel
+		resp.Diagnostics.Append(resp.State.Get(context.Background(), &got)...)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: unexpected diags: %v", tt.id, resp.Diagnostics)
+		}
+		if got.Project.ValueString() != tt.project || got.Database.ValueString() != tt.database ||
+			got.Collection.ValueString() != tt.collection || got.DocumentID.ValueString() != tt.documentID {
+			t.Errorf("%s: got project=%q database=%q collection=%q document_id=%q", tt.id,
+				got.Project.ValueString(), got.Database.ValueString(), got.Collection.ValueString(), got.DocumentID.ValueString())
+		}
 	}
 }
 
@@ -619,38 +390,5 @@ func TestDocumentResource_ComplexFields(t *testing.T) {
 	scores := profile["scores"].([]interface{})
 	if len(scores) != 3 {
 		t.Errorf("profile.scores length = %d, want 3", len(scores))
-	}
-}
-
-// --- URL construction ---
-
-// Verifies that when project and database are overridden from provider defaults,
-// the request URL is constructed with the overridden values in the path.
-func TestDocumentResource_URLConstruction_ProjectOverride(t *testing.T) {
-	var capturedPath string
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedPath = r.URL.Path
-		resp := firestoreDocumentResponse(
-			"projects/custom-project/databases/mydb/documents/items/item1",
-			map[string]interface{}{},
-		)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	client := newTestClient(server)
-
-	// Test that project/database overrides construct the right URL
-	reqURL := "https://firestore.googleapis.com/v1/projects/custom-project/databases/mydb/documents/items/item1"
-	httpReq, _ := http.NewRequest("GET", reqURL, nil)
-	_, err := client.HTTPClient.Do(httpReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if capturedPath != "/v1/projects/custom-project/databases/mydb/documents/items/item1" {
-		t.Errorf("path = %s, want /v1/projects/custom-project/databases/mydb/documents/items/item1", capturedPath)
 	}
 }

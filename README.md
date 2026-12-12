@@ -7,7 +7,7 @@ A Terraform provider for managing Google Cloud Firestore documents.
 ## Requirements
 
 - [Terraform](https://www.terraform.io/downloads.html) >= 1.0
-- [Go](https://golang.org/doc/install) >= 1.21 (for building)
+- [Go](https://golang.org/doc/install) >= 1.26 (for building)
 - A Google Cloud project with Firestore enabled
 
 ## Installation
@@ -192,11 +192,11 @@ Manages a Firestore document.
 Documents can be imported using the format:
 
 ```bash
-# Full format
-terraform import firestore_document.example project/database/collection/document_id
+# Full format: the document's `name` attribute
+terraform import firestore_document.example 'projects/PROJECT/databases/DATABASE/documents/COLLECTION/DOCUMENT_ID'
 
-# Short format (uses provider defaults)
-terraform import firestore_document.example collection/document_id
+# Short format (uses provider defaults); COLLECTION may be a subcollection path like users/u1/orders
+terraform import firestore_document.example COLLECTION/DOCUMENT_ID
 ```
 
 ## Data Sources

@@ -14,10 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: "go.mod"
           cache: true
@@ -26,24 +26,30 @@ jobs:
         run: go build ./...
 
       - name: Run tests with coverage
+        id: tests
+        # An explicit bash shell adds pipefail, so `| tee` can't hide a failing go test.
+        shell: bash
         run: go test -v ./... -coverprofile=coverage.out -covermode=atomic 2>&1 | tee test-output.txt
 
       - name: Display coverage summary
         run: go tool cover -func=coverage.out
 
       - name: Generate PR comment
-        if: github.event_name == 'pull_request'
+        # Report after a test failure too, but not when the build failed before tests ran.
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && github.event_name == 'pull_request' }}
+        env:
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
         run: |
-          # Extract test results
-          TOTAL_TESTS=$(grep -c '^--- PASS\|^--- FAIL' test-output.txt || echo "0")
-          PASSED=$(grep -c '^--- PASS' test-output.txt || echo "0")
-          FAILED=$(grep -c '^--- FAIL' test-output.txt || echo "0")
+          # Extract test results (grep -c prints 0 itself when nothing matches)
+          TOTAL_TESTS=$(grep -c '^--- PASS\|^--- FAIL' test-output.txt || true)
+          PASSED=$(grep -c '^--- PASS' test-output.txt || true)
+          FAILED=$(grep -c '^--- FAIL' test-output.txt || true)
 
           # Extract total coverage percentage
           COVERAGE=$(go tool cover -func=coverage.out | grep '^total:' | awk '{print $NF}')
 
-          # Determine status
-          if [ "$FAILED" -gt 0 ]; then
+          # Determine status from the test step, which also fails when tests don't compile
+          if [ "$TEST_OUTCOME" != "success" ]; then
             STATUS=":x: Tests Failed"
           else
             STATUS=":white_check_mark: Tests Passed"
@@ -64,7 +70,7 @@ jobs:
             echo "<summary>Coverage by function</summary>"
             echo ""
             echo '```'
-            go tool cover -func=coverage.out
+            go tool cover -func=coverage.out || echo "no coverage data"
             echo '```'
             echo ""
             echo "</details>"
@@ -80,8 +86,9 @@ jobs:
           } > pr-comment.md
 
       - name: Post or update PR comment
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@v7
+        # Fork PRs get a read-only token, so they can't comment; skip instead of failing the job.
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && github.event.pull_request.head.repo.full_name == github.repository }}
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
         with:
           script: |
             const fs = require('fs');

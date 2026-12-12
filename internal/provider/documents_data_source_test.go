@@ -6,11 +6,61 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 )
+
+// Verifies Read returns every queried document in the documents list, and an
+// empty list (not null) when nothing matches, so length() and for work on it.
+func TestDocumentsDataSource_Read(t *testing.T) {
+	tests := []struct {
+		desc    string
+		body    string
+		wantIDs []string
+	}{
+		{"two documents",
+			`[{"document":` + aliceDoc("users/a") + `},{"document":` + aliceDoc("users/b") + `},{"readTime":"2024-01-01T00:00:00Z"}]`,
+			[]string{"a", "b"}},
+		{"no documents", `[{"readTime":"2024-01-01T00:00:00Z"}]`, []string{}},
+	}
+
+	ctx := context.Background()
+	var sr datasource.SchemaResponse
+	(&DocumentsDataSource{}).Schema(ctx, datasource.SchemaRequest{}, &sr)
+
+	for _, tt := range tests {
+		var rec recorded
+		d := &DocumentsDataSource{client: fakeFirestore(t, http.StatusOK, tt.body, &rec)}
+		cfg := tfsdk.State{Schema: sr.Schema, Raw: tftypes.NewValue(sr.Schema.Type().TerraformType(ctx), nil)}
+		cfg.SetAttribute(ctx, path.Root("collection"), "users")
+		resp := &datasource.ReadResponse{State: tfsdk.State{Schema: sr.Schema}}
+		d.Read(ctx, datasource.ReadRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: cfg.Raw}}, resp)
+
+		var got DocumentsDataSourceModel
+		resp.Diagnostics.Append(resp.State.Get(ctx, &got)...)
+		var docs []DocumentResult
+		resp.Diagnostics.Append(got.Documents.ElementsAs(ctx, &docs, false)...)
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: unexpected diags: %v", tt.desc, resp.Diagnostics)
+		}
+		if got.Documents.IsNull() || len(docs) != len(tt.wantIDs) {
+			t.Fatalf("%s: documents = %v, want %d entries", tt.desc, got.Documents, len(tt.wantIDs))
+		}
+		for i, id := range tt.wantIDs {
+			if docs[i].DocumentID.ValueString() != id || docs[i].Fields.ValueString() != `{"age":30,"name":"Alice"}` ||
+				docs[i].CreateTime.ValueString() != "2024-01-01T00:00:00Z" || docs[i].UpdateTime.ValueString() != "2024-01-02T00:00:00Z" {
+				t.Errorf("%s: documents[%d] = %+v", tt.desc, i, docs[i])
+			}
+		}
+	}
+}
 
 // Verifies buildFieldFilter constructs a Firestore fieldFilter with the correct
 // fieldPath, operator, and JSON-decoded string value wrapped in a stringValue envelope.
@@ -79,156 +129,114 @@ func TestBuildFieldFilter_BooleanValue(t *testing.T) {
 	}
 }
 
-// Verifies listDocuments sends a GET to the correct collection path, parses a
-// response with two documents, and extracts document IDs and field values.
-func TestListDocuments_Success(t *testing.T) {
-	var capturedMethod string
-	var capturedPath string
+// Verifies Read turns real where, where_group, order_by and limit config into the
+// query Firestore receives, and rejects bad operators before sending anything.
+// The runStructuredQuery tests pass ready-made structs, so only this test checks
+// that config reaches those structs.
+func TestDocumentsDataSource_Read_Query(t *testing.T) {
+	// The blocks as plain Go values, the way Terraform sends them.
+	type cond struct {
+		Field    string `tfsdk:"field"`
+		Operator string `tfsdk:"operator"`
+		Value    string `tfsdk:"value"`
+	}
+	type group struct {
+		GroupOperator string `tfsdk:"group_operator"`
+		Where         []cond `tfsdk:"where"`
+	}
+	type order struct {
+		Field     string `tfsdk:"field"`
+		Direction string `tfsdk:"direction"`
+	}
+	// status = "active" AND (role = "admin" OR role = "editor"), names Z to A, at most 10.
+	const wantQuery = `{
+		"from": [{"collectionId": "users"}],
+		"where": {"compositeFilter": {"op": "AND", "filters": [
+			{"fieldFilter": {"field": {"fieldPath": "status"}, "op": "EQUAL", "value": {"stringValue": "active"}}},
+			{"compositeFilter": {"op": "OR", "filters": [
+				{"fieldFilter": {"field": {"fieldPath": "role"}, "op": "EQUAL", "value": {"stringValue": "admin"}}},
+				{"fieldFilter": {"field": {"fieldPath": "role"}, "op": "EQUAL", "value": {"stringValue": "editor"}}}
+			]}}
+		]}},
+		"orderBy": [{"field": {"fieldPath": "name"}, "direction": "DESCENDING"}],
+		"limit": 10
+	}`
+	tests := []struct {
+		desc, filterOp, groupOp, wantErr string
+	}{
+		{"valid query", "AND", "OR", ""},
+		{"bad filter_operator", "XOR", "OR", "Invalid filter_operator"},
+		{"bad group_operator", "AND", "NAND", "Invalid group_operator"},
+	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedMethod = r.Method
-		capturedPath = r.URL.Path
-
-		resp := map[string]interface{}{
-			"documents": []map[string]interface{}{
-				{
-					"name": "projects/test-project/databases/(default)/documents/users/doc1",
-					"fields": map[string]interface{}{
-						"name": map[string]interface{}{"stringValue": "Alice"},
-					},
-					"createTime": "2024-01-01T00:00:00Z",
-					"updateTime": "2024-01-01T00:00:00Z",
-				},
-				{
-					"name": "projects/test-project/databases/(default)/documents/users/doc2",
-					"fields": map[string]interface{}{
-						"name": map[string]interface{}{"stringValue": "Bob"},
-					},
-					"createTime": "2024-01-02T00:00:00Z",
-					"updateTime": "2024-01-02T00:00:00Z",
-				},
-			},
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	ds := &DocumentsDataSource{client: newTestClient(server)}
 	ctx := context.Background()
-	docs, diags := ds.listDocuments(ctx, "test-project", "(default)", "users")
+	var sr datasource.SchemaResponse
+	(&DocumentsDataSource{}).Schema(ctx, datasource.SchemaRequest{}, &sr)
 
-	if diags.HasError() {
-		for _, d := range diags.Errors() {
-			t.Fatalf("unexpected diag: %s: %s", d.Summary(), d.Detail())
+	for _, tt := range tests {
+		cfg := tfsdk.State{Schema: sr.Schema, Raw: tftypes.NewValue(sr.Schema.Type().TerraformType(ctx), nil)}
+		for name, v := range map[string]interface{}{
+			"collection":      "users",
+			"filter_operator": tt.filterOp,
+			"limit":           int64(10),
+			"where":           []cond{{"status", "EQUAL", `"active"`}},
+			"where_group":     []group{{tt.groupOp, []cond{{"role", "EQUAL", `"admin"`}, {"role", "EQUAL", `"editor"`}}}},
+			"order_by":        []order{{"name", "DESCENDING"}},
+		} {
+			if diags := cfg.SetAttribute(ctx, path.Root(name), v); diags.HasError() {
+				t.Fatalf("%s: setting %s: %v", tt.desc, name, diags)
+			}
 		}
-	}
+		var rec recorded
+		d := &DocumentsDataSource{client: fakeFirestore(t, http.StatusOK, `[]`, &rec)}
+		resp := &datasource.ReadResponse{State: tfsdk.State{Schema: sr.Schema}}
+		d.Read(ctx, datasource.ReadRequest{Config: tfsdk.Config{Schema: sr.Schema, Raw: cfg.Raw}}, resp)
 
-	if capturedMethod != "GET" {
-		t.Errorf("method = %s, want GET", capturedMethod)
-	}
-	if capturedPath != "/v1/projects/test-project/databases/(default)/documents/users" {
-		t.Errorf("path = %s, want /v1/projects/test-project/databases/(default)/documents/users", capturedPath)
-	}
-	if len(docs) != 2 {
-		t.Fatalf("expected 2 documents, got %d", len(docs))
-	}
-	if docs[0].DocumentID.ValueString() != "doc1" {
-		t.Errorf("docs[0].document_id = %s, want doc1", docs[0].DocumentID.ValueString())
-	}
-	if docs[1].DocumentID.ValueString() != "doc2" {
-		t.Errorf("docs[1].document_id = %s, want doc2", docs[1].DocumentID.ValueString())
-	}
-
-	var fields map[string]interface{}
-	json.Unmarshal([]byte(docs[0].Fields.ValueString()), &fields)
-	if fields["name"] != "Alice" {
-		t.Errorf("docs[0].fields.name = %v, want Alice", fields["name"])
+		if tt.wantErr != "" {
+			if !resp.Diagnostics.HasError() || resp.Diagnostics.Errors()[0].Summary() != tt.wantErr || rec.Method != "" {
+				t.Errorf("%s: diags = %v, request = %q; want error %q and no request", tt.desc, resp.Diagnostics, rec.Method, tt.wantErr)
+			}
+			continue
+		}
+		if resp.Diagnostics.HasError() {
+			t.Fatalf("%s: unexpected diags: %v", tt.desc, resp.Diagnostics)
+		}
+		var want interface{}
+		if err := json.Unmarshal([]byte(wantQuery), &want); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(rec.Body["structuredQuery"], want) {
+			got, _ := json.Marshal(rec.Body["structuredQuery"])
+			t.Errorf("%s: query = %s", tt.desc, got)
+		}
 	}
 }
 
-// Verifies listDocuments returns an empty result set without errors when the
-// API returns a collection with no documents.
-func TestListDocuments_EmptyCollection(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		resp := map[string]interface{}{
-			"documents": []map[string]interface{}{},
+// Verifies a subcollection is queried from its parent document (Firestore only
+// accepts a single segment as collectionId), and a top-level one from the root.
+func TestRunStructuredQuery_CollectionPath(t *testing.T) {
+	tests := []struct {
+		collection, wantPath, wantCollectionID string
+	}{
+		{"users", "/v1/projects/test-project/databases/(default)/documents:runQuery", "users"},
+		{"users/u1/orders", "/v1/projects/test-project/databases/(default)/documents/users/u1:runQuery", "orders"},
+	}
+	for _, tt := range tests {
+		var rec recorded
+		ds := &DocumentsDataSource{client: fakeFirestore(t, http.StatusOK, `[{"readTime": "2024-01-01T00:00:00Z"}]`, &rec)}
+		_, diags := ds.runStructuredQuery(context.Background(), "test-project", "(default)", tt.collection,
+			nil, nil, nil, types.Int64Null(), "AND")
+
+		if diags.HasError() {
+			t.Fatalf("%s: unexpected diags: %v", tt.collection, diags)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	ds := &DocumentsDataSource{client: newTestClient(server)}
-	ctx := context.Background()
-	docs, diags := ds.listDocuments(ctx, "test-project", "(default)", "empty_collection")
-
-	if diags.HasError() {
-		t.Fatal("unexpected error for empty collection")
-	}
-	if len(docs) != 0 {
-		t.Errorf("expected 0 documents, got %d", len(docs))
-	}
-}
-
-// Verifies listDocuments surfaces a diagnostic error when the Firestore API
-// returns a 403 Forbidden response.
-func TestListDocuments_APIError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-		w.Write([]byte(`{"error": {"message": "Permission denied"}}`))
-	}))
-	defer server.Close()
-
-	ds := &DocumentsDataSource{client: newTestClient(server)}
-	ctx := context.Background()
-	_, diags := ds.listDocuments(ctx, "test-project", "(default)", "users")
-
-	if !diags.HasError() {
-		t.Fatal("expected error for 403 response")
-	}
-}
-
-// Verifies listDocuments constructs the correct URL path for subcollections
-// (e.g., users/u1/orders) and extracts the document ID from the nested path.
-func TestListDocuments_Subcollection(t *testing.T) {
-	var capturedPath string
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedPath = r.URL.Path
-
-		resp := map[string]interface{}{
-			"documents": []map[string]interface{}{
-				{
-					"name": "projects/test-project/databases/(default)/documents/users/u1/orders/order1",
-					"fields": map[string]interface{}{
-						"product": map[string]interface{}{"stringValue": "Widget"},
-					},
-					"createTime": "2024-01-01T00:00:00Z",
-					"updateTime": "2024-01-01T00:00:00Z",
-				},
-			},
+		if rec.Path != tt.wantPath {
+			t.Errorf("%s: path = %s, want %s", tt.collection, rec.Path, tt.wantPath)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(resp)
-	}))
-	defer server.Close()
-
-	ds := &DocumentsDataSource{client: newTestClient(server)}
-	ctx := context.Background()
-	docs, diags := ds.listDocuments(ctx, "test-project", "(default)", "users/u1/orders")
-
-	if diags.HasError() {
-		t.Fatal("unexpected error")
-	}
-	if capturedPath != "/v1/projects/test-project/databases/(default)/documents/users/u1/orders" {
-		t.Errorf("path = %s, want subcollection path", capturedPath)
-	}
-	if len(docs) != 1 {
-		t.Fatalf("expected 1 document, got %d", len(docs))
-	}
-	if docs[0].DocumentID.ValueString() != "order1" {
-		t.Errorf("document_id = %s, want order1", docs[0].DocumentID.ValueString())
+		sq, _ := rec.Body["structuredQuery"].(map[string]interface{})
+		if want := []interface{}{map[string]interface{}{"collectionId": tt.wantCollectionID}}; !reflect.DeepEqual(sq["from"], want) {
+			t.Errorf("%s: from = %v, want %v", tt.collection, sq["from"], want)
+		}
 	}
 }
 
